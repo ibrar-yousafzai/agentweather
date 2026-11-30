@@ -1,8 +1,13 @@
 """Sensor Fusion and Time Alignment Engine.
 
-Combines heterogeneous feeds from OpenWeather and AQICN into a unified,
-time-aligned record per hourly timestamp. Implements robust imputation
-strategies for missing sensor values.
+Combines feeds from OpenWeather, AQICN and Open-Meteo into one time-aligned
+record per hourly timestamp.
+
+Fusion rule (source priority, first available value wins):
+  temperature / humidity / precip_mm : OpenWeather -> Open-Meteo
+  UV index / rain probability        : Open-Meteo  -> API field / estimate
+  AQI                                : AQICN -> OpenWeather PM2.5 estimate
+Anything still unknown stays NaN and is filled later by impute_timeseries_gaps.
 """
 from typing import Dict, Any, Optional
 import pandas as pd
@@ -11,6 +16,19 @@ from datetime import datetime, timezone
 from src.utils.logger import setup_logger
 
 logger = setup_logger("sensor_fusion")
+
+
+def _first(*values) -> float:
+    """Return the first value that is not None/NaN as float, else NaN."""
+    for v in values:
+        if v is not None:
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                continue
+            if not np.isnan(f):
+                return f
+    return np.nan
 
 
 class SensorFusionEngine:
@@ -30,18 +48,14 @@ class SensorFusionEngine:
 
     @classmethod
     def estimate_uv_index(cls, hour_utc: int, clouds: float, lat: float) -> float:
-        """Estimate solar UV Index based on hour of day, solar zenith approximation, and cloud cover.
+        """Fallback UV estimate from hour of day and cloud cover.
 
-        Used as an accurate physical proxy when 3.0 OneCall UV endpoint is on a paywall.
-        Peak solar intensity occurs between 11:00 AM and 2:00 PM local time.
+        Only used when Open-Meteo is unavailable.
         """
-        # Approximate local solar hour (Karachi is UTC+5)
-        local_hour = (hour_utc + 5) % 24
+        local_hour = (hour_utc + 5) % 24  # Karachi is UTC+5
         if 6 <= local_hour <= 18:
-            # Solar peak at local noon (12:00)
             solar_factor = np.sin((local_hour - 6) / 12 * np.pi)
-            base_uv = 10.0 * solar_factor  # Max tropical UV ~10-11
-            # Cloud attenuation factor (clear sky = 1.0, 100% clouds = 0.3)
+            base_uv = 10.0 * solar_factor
             cloud_factor = 1.0 - (clouds / 100.0) * 0.7
             return float(np.round(np.clip(base_uv * cloud_factor, 0.0, 12.0), 2))
         return 0.0
@@ -52,22 +66,27 @@ class SensorFusionEngine:
         weather_record: Dict[str, Any],
         aqi_record: Optional[Dict[str, Any]] = None,
         pollution_backup: Optional[Dict[str, Any]] = None,
+        open_meteo_record: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Fuse and align weather and AQI records into one canonical schema."""
+        """Fuse and align all source records into one canonical schema."""
         timestamp = cls.align_timestamp()
         hour_utc = timestamp.hour
 
-        # Weather extraction with safe fallbacks
-        temp = float(weather_record.get("temperature", 25.0))
-        humidity = float(weather_record.get("humidity", 50.0))
-        wind_speed = float(weather_record.get("wind_speed", 2.0))
-        wind_deg = float(weather_record.get("wind_deg", 180.0))
-        precip_mm = float(weather_record.get("precipitation_mm", 0.0))
-        clouds = float(weather_record.get("clouds", 0.0))
+        w = weather_record or {}
+        om = open_meteo_record or {}
 
-        # Precipitation probability estimation: derived from clouds + humidity or explicit API field
-        precip_prob = weather_record.get("precipitation_prob")
-        if precip_prob is None:
+        # Weather: OpenWeather first, Open-Meteo as backup, else NaN (no fake defaults)
+        temp = _first(w.get("temperature"), om.get("temperature"))
+        humidity = _first(w.get("humidity"), om.get("humidity"))
+        wind_speed = _first(w.get("wind_speed"))
+        wind_deg = _first(w.get("wind_deg"))
+        precip_mm = _first(w.get("precipitation_mm"), om.get("precipitation_mm"))
+        clouds = _first(w.get("clouds"))
+        pressure = _first(w.get("pressure"))
+
+        # Rain probability: Open-Meteo -> API field -> rule of thumb
+        precip_prob = _first(om.get("precipitation_prob"), w.get("precipitation_prob"))
+        if np.isnan(precip_prob):
             if precip_mm > 0:
                 precip_prob = 90.0
             elif clouds > 75 and humidity > 80:
@@ -75,68 +94,61 @@ class SensorFusionEngine:
             else:
                 precip_prob = 5.0
 
-        # UV Index calculation
-        uv_index = cls.estimate_uv_index(hour_utc, clouds, weather_record.get("latitude", 24.86))
+        # UV index: Open-Meteo -> formula estimate
+        uv_index = _first(om.get("uv_index"))
+        if np.isnan(uv_index):
+            safe_clouds = 0.0 if np.isnan(clouds) else clouds
+            uv_index = cls.estimate_uv_index(
+                hour_utc, safe_clouds, w.get("latitude", 24.86)
+            )
 
-        # AQI primary and secondary fusion
-        aqi_val = None
-        pm25_val = None
-        pm10_val = None
+        # AQI: AQICN first, OpenWeather PM2.5 estimate second, else NaN
+        aqi_val = np.nan
+        pm25_val = np.nan
+        pm10_val = np.nan
 
-        if aqi_record and "aqi" in aqi_record:
+        if aqi_record and aqi_record.get("aqi") is not None:
             aqi_val = float(aqi_record["aqi"])
-            pm25_val = float(aqi_record.get("pm25", 0.0))
-            pm10_val = float(aqi_record.get("pm10", 0.0))
+            pm25_val = _first(aqi_record.get("pm25"))
+            pm10_val = _first(aqi_record.get("pm10"))
         elif pollution_backup:
-            # Source priority fallback: derive AQI from OpenWeather PM2.5
-            pm25_backup = float(pollution_backup.get("pm2_5", 25.0))
-            pm10_val = float(pollution_backup.get("pm10", 40.0))
-            pm25_val = pm25_backup
-            # EPA PM2.5 to AQI approximate linear scaling:
-            aqi_val = float(np.clip(pm25_backup * 3.5, 10.0, 400.0))
-            logger.info("Used OpenWeather air pollution backup to impute AQI.")
-        else:
-            # Documented default imputation: seasonal baseline for urban region
-            aqi_val = 110.0
-            pm25_val = 35.0
-            pm10_val = 60.0
-            logger.warning("Missing both AQI sources; used regional baseline default.")
+            pm25_val = _first(pollution_backup.get("pm2_5"))
+            pm10_val = _first(pollution_backup.get("pm10"))
+            if not np.isnan(pm25_val):
+                aqi_val = float(np.clip(pm25_val * 3.5, 10.0, 400.0))
+                logger.info("Used OpenWeather air pollution backup to estimate AQI.")
 
-        fused = {
+        if np.isnan(aqi_val):
+            logger.warning("Both AQI sources missing; AQI left as NaN for imputation.")
+
+        return {
             "timestamp": timestamp.isoformat(),
-            "city": weather_record.get("city", "Karachi"),
-            "latitude": weather_record.get("latitude", 24.8607),
-            "longitude": weather_record.get("longitude", 67.0011),
-            # Target 1: Air Quality Index
+            "city": w.get("city", "Karachi"),
+            "latitude": w.get("latitude", 24.8607),
+            "longitude": w.get("longitude", 67.0011),
             "aqi": aqi_val,
             "pm25": pm25_val,
             "pm10": pm10_val,
-            # Target 2: Ambient Temperature
             "temperature": temp,
-            # Target 3: Precipitation
             "precipitation_prob": float(precip_prob),
             "precipitation_mm": precip_mm,
-            # Target 4: Humidity
             "humidity": humidity,
-            # Target 5: UV Index
-            "uv_index": uv_index,
-            # Target 6: Wind
+            "uv_index": float(uv_index),
             "wind_speed": wind_speed,
             "wind_deg": wind_deg,
-            # Auxiliary features
             "clouds": clouds,
-            "pressure": float(weather_record.get("pressure", 1013.25)),
+            "pressure": pressure,
         }
-        return fused
 
 
 def impute_timeseries_gaps(df: pd.DataFrame, max_gap_hours: int = 3) -> pd.DataFrame:
     """Documented Time-Series Imputation Strategy:
 
-    1. Short Gaps (<= 3 hours): Linear interpolation along the time index.
-       Maintains smooth continuity for temperature, humidity, and continuous sensor metrics.
-    2. Long Gaps (> 3 hours): Forward fill with fallback to diurnal hour-of-day median.
-       Prevents unrealistic distortion across day/night cycles.
+    1. Short gaps (<= 3 hours): linear interpolation along the time index.
+       Keeps temperature, humidity and other smooth metrics continuous.
+    2. Longer gaps: median of the same hour of day (diurnal median), so a
+       missing 3 AM value gets a typical 3 AM value, not an afternoon one.
+    3. Last resort: the overall column median.
     """
     clean_df = df.copy()
     if "timestamp" in clean_df.columns:

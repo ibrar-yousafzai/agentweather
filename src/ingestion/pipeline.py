@@ -1,14 +1,17 @@
 """Ingestion Pipeline Runner.
 
-Orchestrates live hourly fetching from OpenWeather and AQICN,
-applies sensor fusion, and persists raw snapshots locally and to the Feature Store.
+Orchestrates live hourly fetching from OpenWeather, AQICN and Open-Meteo,
+applies sensor fusion, and persists raw snapshots locally.
+(Feature Store upload is added in a later step.)
 """
-from typing import Dict, Any, Optional
+from typing import Dict, Any
 import json
+
 import pandas as pd
 from src.config import RAW_DATA_DIR, DEFAULT_CITY, DEFAULT_LATITUDE, DEFAULT_LONGITUDE
 from src.ingestion.openweather_client import OpenWeatherClient
 from src.ingestion.aqicn_client import AQICNClient
+from src.ingestion.open_meteo_client import OpenMeteoClient
 from src.ingestion.fusion import SensorFusionEngine
 from src.utils.logger import setup_logger
 
@@ -26,30 +29,20 @@ def run_hourly_ingestion(
 
     ow_client = OpenWeatherClient()
     aqicn_client = AQICNClient()
+    meteo_client = OpenMeteoClient(lat=lat, lon=lon)
 
     weather_data = {}
     pollution_backup = {}
     aqi_data = {}
+    meteo_data = None
 
-    # 1. Fetch OpenWeather
+    # 1. Fetch OpenWeather (a failure leaves the dict empty; no fake values)
     try:
         weather_data = ow_client.fetch_current_weather(lat=lat, lon=lon, city=city)
-        logger.info(f"OpenWeather fetched successfully: Temp={weather_data.get('temperature')}°C")
+        logger.info(f"OpenWeather fetched successfully: Temp={weather_data.get('temperature')} C")
     except Exception as e:
-        logger.warning(f"Using synthetic/fallback weather observation due to: {e}")
-        weather_data = {
-            "source": "fallback",
-            "city": city,
-            "latitude": lat,
-            "longitude": lon,
-            "temperature": 27.5,
-            "humidity": 60.0,
-            "pressure": 1012.0,
-            "wind_speed": 4.1,
-            "wind_deg": 210.0,
-            "clouds": 20.0,
-            "precipitation_mm": 0.0,
-        }
+        logger.warning(f"OpenWeather unavailable, fusion will use other sources: {e}")
+        weather_data = {}
 
     # 2. Fetch OpenWeather Air Pollution backup
     try:
@@ -64,15 +57,29 @@ def run_hourly_ingestion(
     except Exception as e:
         logger.warning(f"AQICN primary unavailable, relying on fusion fallback: {e}")
 
+    # 3b. Fetch Open-Meteo (UV index and rain probability)
+    meteo_data = meteo_client.fetch_current()
+    if meteo_data:
+        logger.info(
+            f"Open-Meteo fetched successfully: UV={meteo_data.get('uv_index')}, "
+            f"RainProb={meteo_data.get('precipitation_prob')}%"
+        )
+
     # 4. Fuse records
     fused_record = SensorFusionEngine.fuse_records(
         weather_record=weather_data,
         aqi_record=aqi_data if aqi_data else None,
         pollution_backup=pollution_backup if pollution_backup else None,
+        open_meteo_record=meteo_data,
     )
+    # Always stamp the requested location, even if a source failed
+    fused_record["city"] = city
+    fused_record["latitude"] = lat
+    fused_record["longitude"] = lon
+
     logger.info(
         f"Fused Observation: AQI={fused_record['aqi']}, "
-        f"Temp={fused_record['temperature']}°C, "
+        f"Temp={fused_record['temperature']} C, "
         f"Humidity={fused_record['humidity']}%, "
         f"Wind={fused_record['wind_speed']} m/s, "
         f"Precip={fused_record['precipitation_mm']} mm, "
